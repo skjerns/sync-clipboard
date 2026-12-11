@@ -23,6 +23,7 @@ import base64
 import errno
 import faulthandler
 import hashlib
+import itertools
 import html
 import json
 import logging
@@ -1425,7 +1426,8 @@ class Clipboard:
         self.wl = is_wayland() and shutil.which('wl-paste') and shutil.which('wl-copy')
         if is_wayland() and not self.wl:
             log.warning('Wayland session but wl-clipboard is missing; clipboard access may fail')
-        self.changed_at = {False: -1.0, True: -1.0}     # primary -> time.monotonic() of last change
+        self.changed_at = {False: 0, True: 0}     # primary -> order number of its last change
+        self._order = itertools.count(1)
         self._watchers = []
         self._closed = False
 
@@ -1444,7 +1446,7 @@ class Clipboard:
     def _qt_changed(self, mode):
         for primary, name in ((False, 'Clipboard'), (True, 'Selection')):
             if mode == qenum(QtGui.QClipboard, 'Mode', name):
-                self.changed_at[primary] = time.monotonic()
+                self.changed_at[primary] = next(self._order)
 
     def _wl_watch(self, primary):
         # wl-paste runs 'echo' for each change; we only count its output lines, never the content
@@ -1457,7 +1459,7 @@ class Clipboard:
                 return
             self._watchers.append(p)
             for _ in p.stdout:
-                self.changed_at[primary] = time.monotonic()
+                self.changed_at[primary] = next(self._order)
             p.wait()
             if not self._closed:
                 log.info('wl-paste --watch ended (%s), restarting', p.returncode)
