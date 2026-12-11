@@ -180,21 +180,77 @@ def test_device_status_and_pending():
     assert cs.pending_devices(peers, trust) == ['c', 'd']
 
 
+def bare_tray(tmp_path, monkeypatch, **cfg):
+    """A TrayApp without tray icon or engine, for the unlock logic."""
+    monkeypatch.setattr(cs, 'KEY_FILE', str(tmp_path / 'device_key.json'))
+    app = cs.TrayApp.__new__(cs.TrayApp)
+    cs.QtCore.QObject.__init__(app)
+    app.cfg = {**cs.DEFAULTS, 'device_name': 'me', **cfg}
+    app.my_key = None
+    app._keyring_tries = 0
+    app._keyring_retry = cs.QtCore.QTimer(app)
+    app._restart_engine = app._update_tooltip = lambda: None
+    return app
+
+
 def test_keyring_password_flow(monkeypatch, tmp_path, qapp):
     """New key: password goes to the keyring; next start unlocks silently with it."""
     store = {}
-    monkeypatch.setattr(cs, 'KEY_FILE', str(tmp_path / 'device_key.json'))
+    app = bare_tray(tmp_path, monkeypatch)
     monkeypatch.setattr(cs, 'keyring_available', lambda: True)
     monkeypatch.setattr(cs, 'keyring_set', lambda pw: store.update(pw=pw) or True)
     monkeypatch.setattr(cs, 'keyring_get', lambda: store.get('pw'))
     monkeypatch.setattr(cs, 'ask_password', lambda *a: pytest.fail('must not ask for a password'))
-    app = cs.TrayApp.__new__(cs.TrayApp)
-    app.cfg = {**cs.DEFAULTS, 'device_name': 'me'}
-    app.my_key = None
     assert app._unlock() and app.my_key is not None
+    assert cs.key_in_keyring(False)
     first = app.my_key.public
     app.my_key = None
     assert app._unlock() and app.my_key.public == first
+
+
+def test_keyring_not_ready_at_login_waits_instead_of_asking(monkeypatch, tmp_path, qapp):
+    """The password only exists in the keyring: never ask for it, retry until the keyring runs."""
+    app = bare_tray(tmp_path, monkeypatch)
+    cs.save_device_key(KEY_A, 'random-secret', in_keyring=True)
+    ready = {'on': False}
+    monkeypatch.setattr(cs, 'keyring_available', lambda: ready['on'])
+    monkeypatch.setattr(cs, 'keyring_get', lambda: 'random-secret')
+    monkeypatch.setattr(cs, 'ask_password', lambda *a: pytest.fail('must not ask for a password'))
+    assert app._unlock(interactive=False) is False and app.my_key is None
+    assert app._keyring_retry.isActive()
+    ready['on'] = True                                   # KWallet is up now
+    app._retry_keyring()
+    assert app.my_key.public == KEY_A.public and not app._keyring_retry.isActive()
+
+
+def test_keyring_detected_again_once_it_runs(monkeypatch):
+    """keyring picks its backend once per process; if KWallet was not up yet, look again later."""
+    keyring = pytest.importorskip('keyring')
+    from keyring import backend, core
+    from keyring.backends import fail, null
+    ready = {'on': False}
+    monkeypatch.setattr(core, '_keyring_backend', fail.Keyring())
+    monkeypatch.setattr(core, '_detect_backend', lambda limit=None: null.Keyring() if ready['on'] else fail.Keyring())
+    assert cs.keyring_available() is False
+    ready['on'] = True
+    assert cs.keyring_available() is True and isinstance(keyring.get_keyring(), null.Keyring)
+
+
+def test_locked_keyring_is_not_asked_again_and_again(monkeypatch, tmp_path, qapp):
+    """A running but locked KWallet shows its own unlock dialog: do not repeat that every 10 s."""
+    app = bare_tray(tmp_path, monkeypatch)
+    cs.save_device_key(KEY_A, 'random-secret', in_keyring=True)
+    monkeypatch.setattr(cs, 'keyring_available', lambda: True)
+    monkeypatch.setattr(cs, 'keyring_get', lambda: None)
+    assert app._unlock(interactive=False) is False and not app._keyring_retry.isActive()
+
+
+def test_own_password_is_asked(monkeypatch, tmp_path, qapp):
+    app = bare_tray(tmp_path, monkeypatch, use_keyring=False)
+    cs.save_device_key(KEY_A, 'my own password')
+    monkeypatch.setattr(cs, 'keyring_available', lambda: False)
+    monkeypatch.setattr(cs, 'ask_password', lambda *a: 'my own password')
+    assert app._unlock(interactive=False) and app.my_key.public == KEY_A.public
 
 
 # ---------------------------------------------------------------- files
@@ -266,6 +322,105 @@ def test_qt_clipboard_roundtrip(qapp, tmp_path):
     cb.set_text('x' * 2000)
     with pytest.raises(cs.Rejected):
         cb.read(1000)
+
+
+# ---------------------------------------------------------------- cleaning copied terminal text
+W = 100     # terminal width of the samples below
+
+
+def wrap(text, width=W, margin='  ', prefix=''):
+    """Lay out one paragraph the way a terminal shows it."""
+    import textwrap
+    first = margin + prefix
+    return textwrap.fill(text, width, initial_indent=first, subsequent_indent=first)
+
+
+def test_unwrap_prose_quote_and_command():
+    para = ('One side effect: selecting text is enough to change what gets sent. If you highlight '
+            'something after copying, a click sends the highlighted text.')
+    quote = 'This is a quoted paragraph that is long enough to wrap in the terminal, more than once at this width.'
+    cmd = 'rsync -avh --exclude __pycache__ /data/source/folder/that/goes/on/ /home/example/target/folder/that/is/long/ && echo done'
+    shown = '\n'.join([
+        '  How it works:',
+        '  - first item, a natural line.',
+        '  - second item: also a natural line',
+        '',
+        wrap(para), '',
+        wrap(quote, prefix='▎ '), '',
+        '  Run this:',
+        wrap(cmd, width=80),          # code blocks wrap at their own width
+        '',
+    ])
+    assert shown.count('\n') > 12
+    assert cs.unwrap_terminal_text(shown) == '\n'.join([
+        'How it works:', '- first item, a natural line.', '- second item: also a natural line', '',
+        para, '', quote, '', 'Run this:', cmd])
+
+
+def test_unwrap_keeps_meant_line_breaks():
+    for text in ['short line\nanother short line',
+                 '│ a │ b │\n│ 1 │ 2 │',
+                 'x' * 90 + '\n- next list item\n- and another',
+                 'A full sentence that is the longest line of this little paragraph here, ending.\nNew sentence.']:
+        assert cs.unwrap_terminal_text(text) == text
+    assert cs.unwrap_terminal_text('⏺ Done.\n  Second line.') == 'Done.\nSecond line.'
+
+
+def test_unwrap_wrapped_list_item_and_continuation():
+    item = '- ' + 'a list item that is long enough to be wrapped by the terminal at the given width ' * 2
+    assert cs.unwrap_terminal_text(wrap(item.strip()) + '\n  - next') == item.strip() + '\n- next'
+    assert cs.unwrap_terminal_text('ls -la \\\n    /tmp') == 'ls -la /tmp'
+    once = cs.unwrap_terminal_text(wrap('word ' * 60))
+    assert cs.unwrap_terminal_text(once) == once == ('word ' * 60).strip()
+
+
+class FakeClip:
+    def __init__(self, clipboard, selection, newest_selection):
+        self.buf = {False: clipboard, True: selection}
+        self.newest = newest_selection
+
+    def newest_is_selection(self):
+        return self.newest
+
+    def read(self, max_bytes, primary=False):
+        text = self.buf[primary]
+        return {'kind': 'text', 'text': text} if text else {'kind': 'none'}
+
+
+class FakeEngine:
+    def __init__(self):
+        self.sent = []
+
+    def send_async(self, content, target):
+        self.sent.append(content.get('text'))
+
+
+@pytest.mark.skipif(cs.WINDOWS, reason='Windows has no primary selection')
+@pytest.mark.parametrize('newest_selection,selection,send_newest,expected', [
+    (True, 'selected', True, ('selected', 'Selection')),
+    (False, 'selected', True, ('copied', 'Clipboard')),
+    (True, 'selected', False, ('copied', 'Clipboard')),     # setting off
+    (True, '', True, ('copied', 'Clipboard')),              # selection empty: use the clipboard
+])
+def test_send_takes_the_newer_of_clipboard_and_selection(tmp_path, monkeypatch, qapp,
+                                                         newest_selection, selection, send_newest, expected):
+    app = bare_tray(tmp_path, monkeypatch, send_newest=send_newest)
+    app.my_key = KEY_A
+    app.engine = FakeEngine()
+    app.clip = FakeClip('copied', selection, newest_selection)
+    app._refresh_icon = lambda: None
+    app.send()
+    assert (app.engine.sent[-1], app._sending_what) == expected
+
+
+def test_qt_clipboard_change_tracking(qapp):
+    cb = cs.Clipboard()
+    cb._qt_changed(cs.qenum(cs.QtGui.QClipboard, 'Mode', 'Clipboard'))
+    assert not cb.newest_is_selection()
+    cb._qt_changed(cs.qenum(cs.QtGui.QClipboard, 'Mode', 'Selection'))
+    assert cb.newest_is_selection()
+    cb._qt_changed(cs.qenum(cs.QtGui.QClipboard, 'Mode', 'Clipboard'))
+    assert not cb.newest_is_selection()
 
 
 def test_control_channel(qapp, tmp_path, monkeypatch):

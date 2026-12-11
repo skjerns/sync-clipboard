@@ -8,8 +8,13 @@ script.
 
 * **Left-click:** send the clipboard. **Right-click:** send to one device,
   receive on/off, received files, Devices…, Settings…
-* `clipsend --send | --settings | --quit` controls the running instance (e.g.
-  bind `--send` to a keyboard shortcut).
+* Linux: if you selected text after copying, the selection (middle-click
+  buffer) is sent instead. You can turn this off in Settings.
+* **Middle-click:** clean text copied from a terminal (e.g. Claude Code): joins
+  lines the terminal wrapped, removes the left margin and quote bars. Lists and
+  paragraphs stay.
+* `clipsend --send | --clean | --settings | --quit` controls the running
+  instance (e.g. bind `--send` or `--clean` to a keyboard shortcut).
 * Received text and images go into the clipboard. Files are saved to
   `~/Downloads/ClipSend/` and put on the clipboard, ready to paste.
 * Icon colour: **green** connected, **grey** offline / locked / not set up,

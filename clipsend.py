@@ -35,6 +35,7 @@ import socket
 import struct
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import unicodedata
@@ -161,6 +162,61 @@ def clean_display(s, maxlen=120):
     return s if WINDOWS else html.escape(s)
 
 
+# ---- cleaning text copied from a terminal (e.g. Claude Code output) ----
+_QUOTE_BAR = re.compile(r'^(\s*)([▎▍▌▏┃│])(?: |$)(.*)$')
+_LIST_ITEM = re.compile(r'^\s*(?:[-*+•◦▪]|\d{1,3}[.)])\s')
+
+
+def unwrap_terminal_text(text):
+    """Undo what copying from a terminal adds: the left margin, quote bars (▎) and the line
+    breaks the terminal put in to wrap long lines. Breaks the author meant stay: paragraphs,
+    list items, short lines. A wrapped line is one where the next line's first word would not
+    have fit, measured against the longest line of its paragraph (the wrap width)."""
+    lines = [ln.rstrip() for ln in text.replace('\r\n', '\n').replace('\r', '\n').split('\n')]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    if not lines:
+        return text
+    lengths = [len(ln) for ln in lines]             # as the terminal showed them
+    if lines[0][:2] in ('⏺ ', '● '):                 # Claude Code's marker before a message
+        lines[0] = '  ' + lines[0][2:]
+    for i, ln in enumerate(lines):
+        m = _QUOTE_BAR.match(ln)
+        if m and not (m.group(2) == '│' and '│' in m.group(3)):    # '│ a │ b │' is a table row
+            lines[i] = m.group(1) + m.group(3)
+    lines = textwrap.dedent('\n'.join(lines)).split('\n')
+    # wrap width of each paragraph (lines between blank lines)
+    width, start = [0] * len(lines), 0
+    for i in range(len(lines) + 1):
+        if i == len(lines) or not lines[i].strip():
+            for j in range(start, i):
+                width[j] = max(lengths[start:i])
+            start = i + 1
+
+    def wrapped(i):
+        prev, cur = lines[i - 1], lines[i]
+        if not prev.strip() or not cur.strip() or _LIST_ITEM.match(cur) or cur.lstrip().startswith(('#', '```')):
+            return False
+        if width[i] < 40 or cur.lstrip()[:1] in '│|├└┌╭╰┃+':     # too short to be wrapped; tables
+            return False
+        word = cur.split()[0]
+        if prev.rstrip()[-1:] in '.!?:' and not word[:1].islower():    # a sentence or an intro ended
+            return False
+        return lengths[i - 1] + 1 + len(word) > width[i]
+
+    out = [lines[0]]
+    for i in range(1, len(lines)):
+        if lines[i - 1].endswith(' \\') and lines[i].strip():          # shell line continuation
+            out[-1] = out[-1][:-1].rstrip() + ' ' + lines[i].strip()
+        elif wrapped(i):
+            out[-1] += ' ' + lines[i].strip()
+        else:
+            out.append(lines[i])
+    return '\n'.join(out)
+
+
 def sanitize_device(name):
     name = re.sub(r'[^A-Za-z0-9._-]', '-', name or '').strip('.-_')[:64]
     return name or 'device'
@@ -187,6 +243,7 @@ DEFAULTS = {
     'receive_enabled': True,
     'apply_to_clipboard': True,
     'set_selection': True,        # Linux: also replace the primary selection (middle-click paste)
+    'send_newest': True,          # Linux: send the selection instead if it was filled after the clipboard
     'download_dir': os.path.join(os.path.expanduser('~'), 'Downloads', 'ClipSend'),
     'use_push': True,
     'poll_interval': 0.5,
@@ -274,6 +331,7 @@ MAGIC = b'CLIPSEND/3\n'
 KEY_FILE = os.path.join(CONFIG_DIR, 'device_key.json')
 TRUST_FILE = os.path.join(CONFIG_DIR, 'trusted_devices.json')
 KEYRING_SERVICE = 'ClipSend'
+KEYRING_NAME = 'the Windows Credential Manager' if WINDOWS else 'KWallet'
 KEYRING_USER = 'device-key'
 MAX_BUNDLE = 2048
 
@@ -388,11 +446,13 @@ def _password_key(password, salt):
     return Scrypt(salt=salt, length=32, n=2 ** 15, r=8, p=1).derive(password.encode('utf-8'))
 
 
-def save_device_key(key, password, path=None):
+def save_device_key(key, password, path=None, in_keyring=False):
+    """in_keyring: the (random) password is kept in the system keyring, the user never sees it."""
     path = path or KEY_FILE
     salt, nonce = os.urandom(16), os.urandom(12)
     ct = AESGCM(_password_key(password, salt)).encrypt(nonce, key.raw(), b'clipsend-device-key-v1')
-    data = json.dumps({'v': 1, 'kdf': 'scrypt', 'salt': _b64e(salt), 'nonce': _b64e(nonce), 'key': _b64e(ct)})
+    data = json.dumps({'v': 1, 'kdf': 'scrypt', 'salt': _b64e(salt), 'nonce': _b64e(nonce), 'key': _b64e(ct),
+                       'keyring': bool(in_keyring)})
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     tmp = f'{path}.tmp{os.getpid()}'
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -416,12 +476,32 @@ def load_device_key(password, path=None):
     return DeviceKey.from_raw(raw)
 
 
+def key_in_keyring(default, path=None):
+    """True if the key file's password is kept in the system keyring (`default` if not recorded)."""
+    try:
+        with open(path or KEY_FILE, encoding='utf-8') as f:
+            v = json.load(f).get('keyring')
+    except (OSError, ValueError):
+        return default
+    return default if v is None else bool(v)
+
+
 def keyring_available():
+    """The keyring package picks its backend once per process. If that happened before KWallet was
+    running (right after login), it stays on 'no keyring' for good, so detect again in that case."""
     try:
         import keyring
+        from keyring import backend, core
         from keyring.backends import fail
+        if isinstance(keyring.get_keyring(), fail.Keyring):
+            try:
+                backend.get_all_keyring.reset()          # forget the cached list of usable backends
+            except (AttributeError, KeyError):
+                pass
+            core.init_backend()
         return not isinstance(keyring.get_keyring(), fail.Keyring)
-    except Exception:
+    except Exception as e:
+        log.info('system keyring not usable: %s', e)
         return False
 
 
@@ -1337,30 +1417,84 @@ def is_wayland():
 
 
 class Clipboard:
-    """Wayland: wl-clipboard (works without focus via data-control on KWin). X11: QClipboard."""
+    """Wayland: wl-clipboard (works without focus via data-control on KWin). X11: QClipboard.
+    primary=True reads the primary selection (Linux: selected text, pasted with middle-click)."""
 
     def __init__(self):
         self.selection = False     # also write the primary selection (Linux, set by the tray app)
         self.wl = is_wayland() and shutil.which('wl-paste') and shutil.which('wl-copy')
         if is_wayland() and not self.wl:
             log.warning('Wayland session but wl-clipboard is missing; clipboard access may fail')
+        self.changed_at = {False: -1.0, True: -1.0}     # primary -> time.monotonic() of last change
+        self._watchers = []
+        self._closed = False
+
+    # ---- which one was filled last (Linux) ----
+    def watch(self):
+        """Start noting when the clipboard and the primary selection change."""
+        if WINDOWS:
+            return
+        if self.wl:
+            for primary in (False, True):
+                threading.Thread(target=self._wl_watch, args=(primary,), daemon=True,
+                                 name='clipsend-watch').start()
+        else:
+            QtGui.QGuiApplication.clipboard().changed.connect(self._qt_changed)
+
+    def _qt_changed(self, mode):
+        for primary, name in ((False, 'Clipboard'), (True, 'Selection')):
+            if mode == qenum(QtGui.QClipboard, 'Mode', name):
+                self.changed_at[primary] = time.monotonic()
+
+    def _wl_watch(self, primary):
+        # wl-paste runs 'echo' for each change; we only count its output lines, never the content
+        while not self._closed:
+            try:
+                p = subprocess.Popen(['wl-paste'] + (['--primary'] if primary else []) + ['--watch', 'echo'],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            except OSError as e:
+                log.warning('cannot watch the clipboard: %s', e)
+                return
+            self._watchers.append(p)
+            for _ in p.stdout:
+                self.changed_at[primary] = time.monotonic()
+            p.wait()
+            if not self._closed:
+                log.info('wl-paste --watch ended (%s), restarting', p.returncode)
+                time.sleep(5)
+
+    def close(self):
+        self._closed = True
+        for p in self._watchers:
+            p.kill()
+
+    def newest_is_selection(self):
+        return self.changed_at[True] > self.changed_at[False]
+
+    @staticmethod
+    def _qt_mime(primary):
+        cb = QtGui.QGuiApplication.clipboard()
+        if primary:
+            return cb.mimeData(qenum(QtGui.QClipboard, 'Mode', 'Selection')) if cb.supportsSelection() else None
+        return cb.mimeData()
 
     # ---- reading ----
-    def types(self):
+    def types(self, primary=False):
         if self.wl:
             try:
-                p = subprocess.run(['wl-paste', '--list-types'], capture_output=True, timeout=5)
+                p = subprocess.run(['wl-paste', '--list-types'] + (['--primary'] if primary else []),
+                                   capture_output=True, timeout=5)
             except subprocess.TimeoutExpired:
                 return []
             if p.returncode != 0:
                 return []
             return [t.strip() for t in p.stdout.decode('utf-8', 'replace').splitlines() if t.strip()]
-        md = QtGui.QGuiApplication.clipboard().mimeData()
+        md = self._qt_mime(primary)
         return list(md.formats()) if md is not None else []
 
-    def get(self, mime, cap):
+    def get(self, mime, cap, primary=False):
         if self.wl:
-            p = subprocess.Popen(['wl-paste', '--no-newline', '--type', mime],
+            p = subprocess.Popen(['wl-paste', '--no-newline', '--type', mime] + (['--primary'] if primary else []),
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
             killer = threading.Timer(10, p.kill)
             killer.start()
@@ -1373,27 +1507,28 @@ class Clipboard:
             if len(data) > cap:
                 raise Rejected(f'clipboard content is larger than the limit ({human_size(cap)})')
             return data
-        md = QtGui.QGuiApplication.clipboard().mimeData()
+        md = self._qt_mime(primary)
         data = bytes(md.data(mime)) if md is not None else b''
         if len(data) > cap:
             raise Rejected(f'clipboard content is larger than the limit ({human_size(cap)})')
         return data
 
-    def get_text(self, types, cap):
+    def get_text(self, types, cap, primary=False):
         if not self.wl:
-            text = QtGui.QGuiApplication.clipboard().text()
+            md = self._qt_mime(primary)
+            text = md.text() if md is not None else ''
             if len(text.encode('utf-8', 'surrogatepass')) > cap:
                 raise Rejected(f'text is larger than the limit ({human_size(cap)})')
             return text
         for t in TEXT_TYPES:
             if t in types:
-                return self.get(t, cap).decode('utf-8', 'replace')
+                return self.get(t, cap, primary).decode('utf-8', 'replace')
         if any(t.startswith('text/') for t in types):
-            return self.get('text/plain', cap).decode('utf-8', 'replace')
+            return self.get('text/plain', cap, primary).decode('utf-8', 'replace')
         return ''
 
-    def _read_qt(self, max_bytes):
-        md = QtGui.QGuiApplication.clipboard().mimeData()
+    def _read_qt(self, max_bytes, primary=False):
+        md = self._qt_mime(primary)
         if md is None:
             return {'kind': 'none'}
         if md.hasUrls():
@@ -1406,7 +1541,7 @@ class Clipboard:
         images = [t for t in formats if t.lower() in IMAGE_MAGIC]
         if images:
             mime = 'image/png' if 'image/png' in images else images[0]
-            data = self.get(mime, max_bytes)
+            data = self.get(mime, max_bytes, primary)
             if data:
                 return {'kind': 'image', 'mime': mime.lower(), 'data': data}
         if md.hasImage():           # image without an encoded format: convert to PNG
@@ -1419,19 +1554,19 @@ class Clipboard:
                 if len(data) > max_bytes:
                     raise Rejected(f'image is larger than the limit ({human_size(max_bytes)})')
                 return {'kind': 'image', 'mime': 'image/png', 'data': data}
-        text = self.get_text(formats, max_bytes)
+        text = self.get_text(formats, max_bytes, primary)
         if text:
             return {'kind': 'text', 'text': text}
         return {'kind': 'none'}
 
-    def read(self, max_bytes):
-        """Return a content dict describing the clipboard."""
+    def read(self, max_bytes, primary=False):
+        """Return a content dict describing the clipboard (or the primary selection)."""
         if not self.wl:
-            return self._read_qt(max_bytes)
-        types = self.types()
+            return self._read_qt(max_bytes, primary)
+        types = self.types(primary)
         tl = [t.lower() for t in types]
         if 'text/uri-list' in tl:
-            raw = self.get('text/uri-list', 1 << 20).decode('utf-8', 'replace')
+            raw = self.get('text/uri-list', 1 << 20, primary).decode('utf-8', 'replace')
             paths = []
             for line in raw.splitlines():
                 line = line.strip()
@@ -1447,10 +1582,10 @@ class Clipboard:
         images = [t for t in types if t.lower() in IMAGE_MAGIC]
         if images:
             mime = 'image/png' if 'image/png' in images else images[0]
-            data = self.get(mime, max_bytes)
+            data = self.get(mime, max_bytes, primary)
             if data:
                 return {'kind': 'image', 'mime': mime.lower(), 'data': data}
-        text = self.get_text(types, max_bytes)
+        text = self.get_text(types, max_bytes, primary)
         if text:
             return {'kind': 'text', 'text': text}
         return {'kind': 'none'}
@@ -1888,7 +2023,7 @@ class Engine(QtCore.QObject):
 # --------------------------------------------------------------------------- #
 # local control socket (`clipsend --send` etc.)
 # --------------------------------------------------------------------------- #
-COMMANDS = ('send', 'settings', 'quit', 'ping')
+COMMANDS = ('send', 'clean', 'settings', 'quit', 'ping')
 
 
 def sock_path():
@@ -2321,6 +2456,11 @@ class SettingsDialog(QtWidgets.QDialog):
         f.addRow('This device', self.dev)
         f.addRow('Left-click sends to', self.target)
         f.addRow('Max. transfer size', self.maxsize)
+        self.newest = W.QCheckBox('Send the selection if it was filled after the clipboard (selected text, '
+                                  'middle-click buffer)')
+        self.newest.setChecked(cfg['send_newest'])
+        if not WINDOWS:             # Windows has no primary selection
+            f.addRow(self.newest)
         lay.addWidget(g)
 
         # receiving
@@ -2419,6 +2559,7 @@ class SettingsDialog(QtWidgets.QDialog):
                  device_name=self.dev.text().strip(),
                  max_size_mb=self.maxsize.value(), receive_enabled=self.recv.isChecked(),
                  apply_to_clipboard=self.apply.isChecked(), set_selection=self.selection.isChecked(),
+                 send_newest=self.newest.isChecked(),
                  download_dir=os.path.expanduser(self.ddir.text().strip()) or DEFAULTS['download_dir'],
                  use_push=self.push.isChecked(), poll_interval=self.poll.value(),
                  max_age_min=self.age.value(), use_keyring=self.use_keyring.isChecked(),
@@ -2582,6 +2723,8 @@ class TrayApp(QtCore.QObject):
         self.cfg = load_config()
         self.clip = Clipboard()
         self.clip.selection = self.cfg['set_selection'] and not WINDOWS
+        self.clip.watch()
+        self._sending_what = 'Clipboard'
         self.engine = None
         self.trust = TrustStore()
         self.my_key = None
@@ -2628,7 +2771,11 @@ class TrayApp(QtCore.QObject):
         self.ctl.command.connect(self._command)
         self.ctl.start()
 
-        self._unlock()
+        self._keyring_tries = 0
+        self._keyring_retry = QtCore.QTimer(self)
+        self._keyring_retry.setInterval(10_000)
+        self._keyring_retry.timeout.connect(self._retry_keyring)
+        self._unlock(interactive=False)
         self._restart_engine()
         self._update_tooltip()
 
@@ -2709,22 +2856,16 @@ class TrayApp(QtCore.QObject):
         QtCore.QTimer.singleShot(0, self._prompt_new_device)
 
     # ---- device key ----
-    def _unlock(self):
-        """Load (or create) this device's key. Its password comes from the system keyring
-        (KWallet / Windows Credential Manager) if enabled, otherwise you are asked for it."""
-        use_kr = self.cfg['use_keyring'] and keyring_available()
+    def _unlock(self, interactive=True):
+        """Load (or create) this device's key. Its password is either kept in the system keyring
+        (KWallet / Windows Credential Manager; random, never shown) or chosen by you and asked here."""
         if not os.path.exists(KEY_FILE):
             return self._create_key()
-        pw = keyring_get() if use_kr else None
-        if pw:
-            try:
-                self.my_key = load_device_key(pw)
-                return True
-            except ValueError as e:
-                log.warning('key password from the system keyring does not fit: %s', e)
+        if key_in_keyring(self.cfg['use_keyring']):
+            return self._unlock_from_keyring(interactive)
         while True:
             pw = ask_password(None, 'Unlock ClipSend',
-                              f'Password of the device key of "{self.cfg["device_name"]}":')
+                              f'Password you chose for the device key of "{self.cfg["device_name"]}":')
             if pw is None:
                 return False
             try:
@@ -2732,14 +2873,66 @@ class TrayApp(QtCore.QObject):
                 break
             except ValueError as e:
                 QtWidgets.QMessageBox.warning(None, 'ClipSend', f'Could not unlock the key: {e}')
-        if use_kr:
+        if self.cfg['use_keyring'] and keyring_available():
             self._protect_key_with_keyring()
         return True
+
+    def _unlock_from_keyring(self, interactive):
+        """The password is only in the keyring: never ask the user for it. Right after login the
+        keyring may not be running yet, so retry quietly; on a click, offer to retry or a new key."""
+        running = keyring_available()
+        if not running:
+            why = f'{KEYRING_NAME} is not running'
+        else:
+            pw = keyring_get()           # a locked KWallet shows its own unlock dialog here
+            if pw:
+                try:
+                    self.my_key = load_device_key(pw)
+                    self._keyring_retry.stop()
+                    return True
+                except ValueError as e:
+                    log.warning('the key password in the system keyring does not fit: %s', e)
+                    self._keyring_retry.stop()
+                    if not interactive:
+                        return False
+            why = f'{KEYRING_NAME} did not provide the password (locked, or the request was cancelled)'
+        if not interactive:
+            # right after login the keyring may not be running yet: wait up to 5 min. Do not retry a
+            # running but locked one, that would show its unlock dialog again and again.
+            if not running and self._keyring_tries < 30:
+                self._keyring_tries += 1
+                self._keyring_retry.start()
+            else:
+                self._keyring_retry.stop()
+                log.warning('device key still locked: %s. Click the tray icon to retry.', why)
+            return False
+        self._keyring_retry.stop()
+        log.info('device key locked: %s', why)
+        W = QtWidgets.QMessageBox
+        box = W(qenum(W, 'Icon', 'Warning'), 'Unlock ClipSend',
+                f'The password of this device\'s key is kept in {KEYRING_NAME}, but {why}.\n\n'
+                f'Unlock {KEYRING_NAME} and try again. Or create a new key for this device; the other devices '
+                'then have to accept it again.')
+        retry = box.addButton('Try again', qenum(W, 'ButtonRole', 'AcceptRole'))
+        new = box.addButton('New key…', qenum(W, 'ButtonRole', 'DestructiveRole'))
+        box.addButton('Cancel', qenum(W, 'ButtonRole', 'RejectRole'))
+        qexec(box)
+        if box.clickedButton() is retry:
+            return self._unlock_from_keyring(True)
+        if box.clickedButton() is new:
+            return self._create_key()
+        return False
+
+    def _retry_keyring(self):
+        if self.my_key is None and self._unlock_from_keyring(False):
+            log.info('device key unlocked from the system keyring')
+            self._restart_engine()
+            self._update_tooltip()
 
     def _protect_key_with_keyring(self):
         pw = secrets.token_urlsafe(32)
         if keyring_set(pw):
-            save_device_key(self.my_key, pw)
+            save_device_key(self.my_key, pw, in_keyring=True)
             return True
         return False
 
@@ -2829,7 +3022,7 @@ class TrayApp(QtCore.QObject):
         self._refresh_icon()
         tgt = 'all other devices' if self.cfg['target'] == '*' else self.cfg['target']
         tip = (f'ClipSend – {self.cfg["device_name"]} ({self.state})\n'
-               f'Left-click: send clipboard to {tgt}')
+               f'Left-click: send clipboard to {tgt}\nMiddle-click: clean copied terminal text')
         if self.devices:
             tip += f'\nOther devices: {", ".join(self.devices)}'
         pending = pending_devices(self.peers, self.trust)
@@ -2860,10 +3053,14 @@ class TrayApp(QtCore.QObject):
     def _activated(self, reason):
         if reason == qenum(QtWidgets.QSystemTrayIcon, 'ActivationReason', 'Trigger'):
             self.send()
+        elif reason == qenum(QtWidgets.QSystemTrayIcon, 'ActivationReason', 'MiddleClick'):
+            self.clean_clipboard()
 
     def _command(self, cmd):
         if cmd == 'send':
             self.send()
+        elif cmd == 'clean':
+            self.clean_clipboard()
         elif cmd == 'settings':
             self.show_settings()
         elif cmd == 'quit':
@@ -2879,8 +3076,12 @@ class TrayApp(QtCore.QObject):
             self.show_settings()
             return
         max_bytes = int(self.cfg['max_size_mb'] * 1024 * 1024)
+        primary = bool(self.cfg['send_newest'] and not WINDOWS and self.clip.newest_is_selection())
         try:
-            content = self.clip.read(max_bytes)
+            content = self.clip.read(max_bytes, primary)
+            if primary and content['kind'] == 'none':       # selection gone (e.g. its app closed)
+                primary = False
+                content = self.clip.read(max_bytes)
         except Rejected as e:
             self.notify('ClipSend: not sent', clean_display(str(e), 300), error=True)
             return
@@ -2892,13 +3093,41 @@ class TrayApp(QtCore.QObject):
             self.notify('ClipSend', 'Clipboard is empty (or has an unsupported type).', error=True)
             return
         self._sending = True
+        self._sending_what = 'Selection' if primary else 'Clipboard'
         self._refresh_icon()
         self.engine.send_async(content, target or self.cfg['target'])
+
+    def clean_clipboard(self):
+        """Middle-click: remove terminal line wrapping, margin and quote bars from copied text."""
+        primary = bool(self.cfg['send_newest'] and not WINDOWS and self.clip.newest_is_selection())
+        try:
+            content = self.clip.read(int(self.cfg['max_size_mb'] * 1024 * 1024), primary)
+        except Exception as e:
+            self.notify('ClipSend: cannot read clipboard', clean_display(str(e), 300), error=True)
+            return
+        if content['kind'] != 'text':
+            self.notify('ClipSend', 'No text in the clipboard to clean.', error=True)
+            return
+        text = content['text']
+        cleaned = unwrap_terminal_text(text)
+        if cleaned == text:
+            self.notify('ClipSend', 'Nothing to clean.')
+            return
+        try:
+            self.clip.set_text(cleaned)
+        except Exception as e:
+            log.exception('writing the clipboard failed')
+            self.notify('ClipSend: cannot write clipboard', clean_display(str(e), 300), error=True)
+            return
+        finally:
+            self._clip_written = time.monotonic()
+        joined = text.count('\n') - cleaned.count('\n')
+        self.notify('Clipboard cleaned', f'{joined} line break(s) removed' if joined > 0 else 'Margin removed')
 
     def _on_sent(self, summary):
         self._sending = False
         self._refresh_icon()
-        self.notify('Clipboard sent', clean_display(summary, 200), kind='sent')
+        self.notify(f'{self._sending_what} sent', clean_display(summary, 200), kind='sent')
 
     def _on_error(self, title, msg):
         self._sending = False
@@ -2988,6 +3217,7 @@ class TrayApp(QtCore.QObject):
     def quit(self):
         if self.engine:
             self.engine.stop()
+        self.clip.close()
         try:
             self.ctl.close()
         except OSError:
@@ -3050,12 +3280,14 @@ def main():
     ap = argparse.ArgumentParser(prog='clipsend', description='Send your clipboard to your other machines.')
     g = ap.add_mutually_exclusive_group()
     g.add_argument('--send', action='store_true', help='tell the running instance to send the clipboard')
+    g.add_argument('--clean', action='store_true',
+                   help='clean the clipboard: remove line wrapping and margin from text copied from a terminal')
     g.add_argument('--settings', action='store_true', help='open the settings of the running instance')
     g.add_argument('--quit', action='store_true', help='quit the running instance')
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
 
-    for cmd in ('send', 'settings', 'quit'):
+    for cmd in ('send', 'clean', 'settings', 'quit'):
         if getattr(args, cmd):
             if send_command(cmd):
                 if cmd == 'quit' and not wait_for_exit():
